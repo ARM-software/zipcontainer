@@ -687,10 +687,21 @@ const char* zipc_strerror(zipc_status err)
 	}
 }
 
+static bool parse_mode(const char* mode, zipc_mode* out)
+{
+	if (!mode || !mode[0] || mode[1]) return false;
+	if (mode[0] == 'r') *out = ZIPC_READ_ONLY;
+	else if (mode[0] == 'w') *out = ZIPC_WRITE_ONLY;
+	else if (mode[0] == 'a') *out = ZIPC_APPEND;
+	else return false;
+	return true;
+}
+
 zipc* zipc_open(const char* filename, const char* mode, enum zipc_status* err)
 {
 	if (err) *err = ZIPC_SUCCESS;
-	if (!filename || !mode || strlen(mode) != 1)
+	zipc_mode parsed_mode;
+	if (!filename || !parse_mode(mode, &parsed_mode))
 	{
 		if (err) *err = ZIPC_SYNTAX_ERROR;
 		return nullptr;
@@ -698,15 +709,7 @@ zipc* zipc_open(const char* filename, const char* mode, enum zipc_status* err)
 
 	zipc* z = new zipc();
 	z->filename = filename;
-	if (mode[0] == 'r') z->mode = ZIPC_READ_ONLY;
-	else if (mode[0] == 'w') z->mode = ZIPC_WRITE_ONLY;
-	else if (mode[0] == 'a') z->mode = ZIPC_APPEND;
-	else
-	{
-		if (err) *err = ZIPC_SYNTAX_ERROR;
-		delete z;
-		return nullptr;
-	}
+	z->mode = parsed_mode;
 
 	const char* fopen_mode = (z->mode == ZIPC_READ_ONLY) ? "rb" : (z->mode == ZIPC_WRITE_ONLY ? "wb+" : "rb+");
 	z->fp = fopen(filename, fopen_mode);
@@ -764,7 +767,8 @@ zipc* zipc_open(const char* filename, const char* mode, enum zipc_status* err)
 zipc* zipc_open_fd(int fd, const char* mode, int close_fd, enum zipc_status* err)
 {
 	if (err) *err = ZIPC_SUCCESS;
-	if (fd < 0 || !mode || strlen(mode) != 1)
+	zipc_mode parsed_mode;
+	if (fd < 0 || !parse_mode(mode, &parsed_mode))
 	{
 		if (err) *err = ZIPC_SYNTAX_ERROR;
 		return nullptr;
@@ -783,16 +787,7 @@ zipc* zipc_open_fd(int fd, const char* mode, int close_fd, enum zipc_status* err
 
 	zipc* z = new zipc();
 	z->filename = "fd:" + std::to_string(fd);
-	if (mode[0] == 'r') z->mode = ZIPC_READ_ONLY;
-	else if (mode[0] == 'w') z->mode = ZIPC_WRITE_ONLY;
-	else if (mode[0] == 'a') z->mode = ZIPC_APPEND;
-	else
-	{
-		if (err) *err = ZIPC_SYNTAX_ERROR;
-		if (!close_fd) close(target_fd);
-		delete z;
-		return nullptr;
-	}
+	z->mode = parsed_mode;
 
 	const char* fopen_mode = (z->mode == ZIPC_READ_ONLY) ? "rb" : (z->mode == ZIPC_WRITE_ONLY ? "wb+" : "rb+");
 	z->fp = fdopen(target_fd, fopen_mode);

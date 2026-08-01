@@ -911,6 +911,21 @@ static void test_open_fd()
 	// fd should still be open since close_fd was 0
 	int flags = fcntl(fd, F_GETFL);
 	assert(flags >= 0);
+
+	const char* invalid_modes[] = {nullptr, "", "x", "rb", "wb", "ab"};
+	for (const char* mode : invalid_modes)
+	{
+		z = zipc_open(filename, mode, &r);
+		assert(!z);
+		assert(r == ZIPC_SYNTAX_ERROR);
+		for (int close_fd : {0, 1})
+		{
+			z = zipc_open_fd(fd, mode, close_fd, &r);
+			assert(!z);
+			assert(r == ZIPC_SYNTAX_ERROR);
+			assert(fcntl(fd, F_GETFD) >= 0);
+		}
+	}
 	close(fd);
 
 	unlink(filename);
