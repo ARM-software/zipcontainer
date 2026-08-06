@@ -983,15 +983,38 @@ int main(int argc, char** argv)
 	z = zipc_open(stream_zip_filename, "w", &r);
 	assert(r == ZIPC_SUCCESS);
 	assert(z);
-	zipcstream* stream = zipc_stream_open(z, "stream.txt", "", &r);
+	zipcstream* stream = zipc_stream_open(z, "stream.txt", "w", &r);
+	assert(stream == nullptr);
+	assert(r == ZIPC_UNSUPPORTED_FEATURE);
+
+	stream = zipc_stream_open(z, "stream.txt", "", &r);
 	assert(r == ZIPC_SUCCESS);
 	assert(stream);
 	const char* part1 = "Stream ";
 	const char* part2 = "write test";
 	r = zipc_stream_write(z, stream, strlen(part1), part1);
 	assert(r == ZIPC_SUCCESS);
+	r = zipc_stream_write(z, stream, 5, nullptr);
+	assert(r == ZIPC_SYNTAX_ERROR);
+	r = zipc_stream_write(z, stream, 0, nullptr);
+	assert(r == ZIPC_SUCCESS);
 	r = zipc_stream_write(z, stream, strlen(part2), part2);
 	assert(r == ZIPC_SUCCESS);
+
+	const char* other_filename = "stream-other.zip";
+	zipc* other = zipc_open(other_filename, "w", &r);
+	assert(other);
+	assert(r == ZIPC_SUCCESS);
+	zipcstream* wrong_parent_stream = zipc_stream_open(z, "wrong.txt", "", &r);
+	assert(wrong_parent_stream);
+	assert(r == ZIPC_SUCCESS);
+	// A write with the wrong parent consumes the stream.
+	r = zipc_stream_write(other, wrong_parent_stream, strlen(part1), part1);
+	assert(r == ZIPC_SYNTAX_ERROR);
+	r = zipc_close(other);
+	assert(r == ZIPC_SUCCESS);
+	unlink(other_filename);
+
 	r = zipc_stream_close(z, stream);
 	assert(r == ZIPC_SUCCESS);
 	assert(zipc_validate(z) == ZIPC_SUCCESS);
@@ -1004,6 +1027,9 @@ int main(int argc, char** argv)
 	z = zipc_open(stream_zip_filename, "r", &r);
 	assert(r == ZIPC_SUCCESS);
 	assert(z);
+	stream = zipc_stream_open(z, "readonly.txt", "", &r);
+	assert(stream == nullptr);
+	assert(r == ZIPC_PERMISSION_FAILURE);
 	const char* full_stream = "Stream write test";
 	char stream_readback[128];
 	memset(stream_readback, 0, sizeof(stream_readback));
@@ -1129,9 +1155,4 @@ int main(int argc, char** argv)
 	z = zipc_open(ENCRYPTED_ZIP, "r", &r);
 	assert(z == nullptr);
 	assert(r == ZIPC_UNSUPPORTED_FEATURE);
-
-	// TBD test zipc_stream_*() calls
-	//zipcstream* zipc_stream_open(zipc* handle, const char* path, const char* mode);
-	//int zipc_stream_write(zipcstream* handle, const char* path, size_t size, void* ptr);
-	//int zipc_stream_close(zipcstream* handle);
 }
