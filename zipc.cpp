@@ -712,7 +712,15 @@ zipc* zipc_open(const char* filename, const char* mode, enum zipc_status* err)
 	z->fp = fopen(filename, fopen_mode);
 	if (!z->fp && z->mode == ZIPC_APPEND)
 	{
-		z->fp = fopen(filename, "wb+");
+		int fd = open(filename, O_RDWR | O_CREAT | O_EXCL, 0666);
+		if (fd != -1)
+		{
+			z->fp = fdopen(fd, "wb+");
+			if (!z->fp)
+			{
+				close(fd);
+			}
+		}
 		if (z->fp && !write_empty_archive(z->fp))
 		{
 			fclose(z->fp);
