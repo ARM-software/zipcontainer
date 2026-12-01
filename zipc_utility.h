@@ -69,6 +69,18 @@ std::vector<std::string> zipc_files(const std::string& zipname,	const std::strin
 enum zipc_status zipc_add_file(const std::string& zipname, const std::string& targetFile);
 
 /// Extract `targetFile` from `zipname`, using `targetFile` as both the packed path and
-/// output filesystem path. Overwrites the output file if it already exists.
+/// output filesystem path, relative to the current directory. Uses zipc_extract_file_at
+/// for safe extraction; parent directories must exist and must not be symlinks.
 enum zipc_status zipc_extract_file(const std::string& zipname, const std::string& targetFile);
+
+/// Extract an entry beneath directory_fd, using its relative archive name as the output
+/// path. Rejects absolute paths, '..' components, backslashes and embedded NULs.
+/// Parent directories must already exist; symlinks in parent components are rejected.
+/// Returns ZIPC_PATH_NOT_FOUND if the destination is the open archive or a hard link to it.
+/// On success, atomically replaces the destination (including a symlink or hard link)
+/// with a new regular file with mode 0600, without modifying the old inode. On failure,
+/// leaves an existing destination unchanged. Does not take ownership of either handle.
+/// The caller must prevent untrusted modification of destination directories during
+/// extraction, and synchronize access to the archive handle. No process chdir is used.
+enum zipc_status zipc_extract_file_at(zipc* handle, const std::string& entry, int directory_fd);
 #endif

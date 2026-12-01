@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <stdint.h>
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -608,6 +609,136 @@ static const zipc_file_diff* find_diff(const zipc_comparison* comparison, const 
 	return nullptr;
 }
 
+static void test_safe_extraction()
+{
+	char root[] = "extract-safe-XXXXXX";
+	assert(mkdtemp(root));
+	const std::string base = root;
+	const std::string output = base + "/output";
+	const std::string outside = base + "/outside";
+	const std::string archive = output + "/test.zip";
+	assert(mkdir(output.c_str(), 0700) == 0);
+	assert(mkdir(outside.c_str(), 0700) == 0);
+	assert(mkdir((output + "/nested").c_str(), 0700) == 0);
+	write_text_file((outside + "/victim").c_str(), "untouched");
+	assert(symlink("../outside", (output + "/link").c_str()) == 0);
+	assert(symlink("../outside/victim", (output + "/victim").c_str()) == 0);
+	assert(link((outside + "/victim").c_str(), (output + "/hard").c_str()) == 0);
+	assert(symlink("test.zip", (output + "/archive-symlink").c_str()) == 0);
+	const std::string wrapper_parent = output + "/link/victim";
+	const std::string wrapper_leaf = output + "/wrapper";
+	const test_entry entries[] = {
+		{"nested/file", "nested contents"},
+		{"nested///repeated", "repeated separators"},
+		{"test.zip", "would replace the archive"},
+		{"archive-hardlink", "would replace an archive hard link"},
+		{"archive-symlink", "replaces only the symlink"},
+		{"victim", "replacement"},
+		{"hard", "replacement"},
+		{"empty", ""},
+		{"blocked", "cannot replace a directory"},
+		{"link/victim", "bad"},
+		{"../outside/victim", "bad"},
+		{wrapper_parent.c_str(), "bad"},
+		{wrapper_leaf.c_str(), "wrapper contents"},
+	};
+	create_test_archive(archive.c_str(), entries, sizeof(entries) / sizeof(entries[0]));
+	assert(link(archive.c_str(), (output + "/archive-hardlink").c_str()) == 0);
+	const auto archive_contents = read_binary_file(archive.c_str());
+	enum zipc_status status = ZIPC_SUCCESS;
+	zipc* z = zipc_open(archive.c_str(), "r", &status);
+	assert(z);
+	const int directory_fd = open(output.c_str(), O_RDONLY | O_DIRECTORY);
+	assert(directory_fd >= 0);
+	const char* invalid[] = {"../outside/victim", "a/../../victim", "a/..", "/tmp/victim", "a\\victim", "", "nested/", "."};
+	for (const char* path : invalid) assert(zipc_extract_file_at(z, path, directory_fd) == ZIPC_SYNTAX_ERROR);
+	assert(zipc_extract_file_at(z, std::string("victim\0ignored", 14), directory_fd) == ZIPC_SYNTAX_ERROR);
+	assert(zipc_extract_file_at(z, "link/victim", directory_fd) != ZIPC_SUCCESS);
+	assert(zipc_extract_file_at(z, "missing", directory_fd) == ZIPC_PATH_NOT_FOUND);
+	assert(zipc_extract_file_at(z, "test.zip", directory_fd) == ZIPC_PATH_NOT_FOUND);
+	assert(zipc_extract_file_at(z, "archive-hardlink", directory_fd) == ZIPC_PATH_NOT_FOUND);
+	assert(zipc_extract_file_at(z, "archive-symlink", directory_fd) == ZIPC_SUCCESS);
+	assert(read_binary_file(archive.c_str()) == archive_contents);
+	assert(read_binary_file((output + "/archive-hardlink").c_str()) == archive_contents);
+	assert(read_text_file((output + "/archive-symlink").c_str()) == "replaces only the symlink");
+#ifdef O_PATH
+	assert(chmod(output.c_str(), 0100) == 0);
+	assert(chmod((output + "/nested").c_str(), 0300) == 0);
+#endif
+	assert(zipc_extract_file_at(z, "nested/file", directory_fd) == ZIPC_SUCCESS);
+	assert(read_text_file((output + "/nested/file").c_str()) == "nested contents");
+#ifdef O_PATH
+	assert(chmod(output.c_str(), 0700) == 0);
+	assert(chmod((output + "/nested").c_str(), 0700) == 0);
+#endif
+	assert(zipc_extract_file_at(z, "nested///repeated", directory_fd) == ZIPC_SUCCESS);
+	assert(read_text_file((output + "/nested/repeated").c_str()) == "repeated separators");
+	const mode_t previous_umask = umask(0400);
+	const enum zipc_status empty_status = zipc_extract_file_at(z, "empty", directory_fd);
+	umask(previous_umask);
+	assert(empty_status == ZIPC_SUCCESS);
+	assert(file_size_on_disk((output + "/empty").c_str()) == 0);
+	struct stat st;
+	assert(stat((output + "/empty").c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+	// A directory cannot be replaced by a file; failed rename must clean up too.
+	assert(mkdir((output + "/blocked").c_str(), 0700) == 0);
+	assert(zipc_extract_file_at(z, "blocked", directory_fd) == ZIPC_IO_FAILURE);
+	assert(lstat((output + "/blocked").c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+	assert(zipc_extract_file_at(z, "victim", directory_fd) == ZIPC_SUCCESS);
+	assert(zipc_extract_file_at(z, "hard", directory_fd) == ZIPC_SUCCESS);
+	assert(read_text_file((outside + "/victim").c_str()) == "untouched");
+	assert(lstat((output + "/victim").c_str(), &st) == 0 && S_ISREG(st.st_mode));
+	assert((st.st_mode & 0777) == 0600);
+	assert(zipc_close(z) == ZIPC_SUCCESS);
+
+	// The original helper must also reject parent links and safely replace leaf links.
+	assert(zipc_extract_file(archive, wrapper_parent) != ZIPC_SUCCESS);
+	assert(symlink("../outside/victim", wrapper_leaf.c_str()) == 0);
+	assert(zipc_extract_file(archive, wrapper_leaf) == ZIPC_SUCCESS);
+	assert(read_text_file(wrapper_leaf.c_str()) == "wrapper contents");
+	assert(read_text_file((outside + "/victim").c_str()) == "untouched");
+	assert(unlink(wrapper_leaf.c_str()) == 0);
+	assert(symlink("../outside/missing", wrapper_leaf.c_str()) == 0);
+	assert(zipc_extract_file(archive, wrapper_leaf) == ZIPC_SUCCESS);
+	assert(access((outside + "/missing").c_str(), F_OK) == -1);
+
+	// A failed copy must preserve the old destination and remove its temporary file.
+	const std::string large(128 * 1024, 'x');
+	const test_entry broken_entry[] = {{"victim", large.c_str()}};
+	const std::string broken = base + "/broken.zip";
+	create_test_archive(broken.c_str(), broken_entry, 1);
+	z = zipc_open(broken.c_str(), "r", &status);
+	assert(z);
+	assert(truncate(broken.c_str(), 0) == 0);
+	assert(zipc_extract_file_at(z, "victim", directory_fd) == ZIPC_IO_FAILURE);
+	assert(read_text_file((output + "/victim").c_str()) == "replacement");
+	assert(zipc_close(z) == ZIPC_SUCCESS);
+	DIR* dir = opendir(output.c_str());
+	assert(dir);
+	struct dirent* entry;
+	while ((entry = readdir(dir))) assert(strncmp(entry->d_name, ".zipc_tmp_", 10) != 0);
+	assert(closedir(dir) == 0);
+	assert(close(directory_fd) == 0);
+
+	assert(unlink((output + "/nested/file").c_str()) == 0);
+	assert(unlink((output + "/nested/repeated").c_str()) == 0);
+	assert(rmdir((output + "/nested").c_str()) == 0);
+	assert(unlink((output + "/link").c_str()) == 0);
+	assert(unlink((output + "/victim").c_str()) == 0);
+	assert(unlink((output + "/hard").c_str()) == 0);
+	assert(unlink((output + "/archive-hardlink").c_str()) == 0);
+	assert(unlink((output + "/archive-symlink").c_str()) == 0);
+	assert(unlink((output + "/empty").c_str()) == 0);
+	assert(rmdir((output + "/blocked").c_str()) == 0);
+	assert(unlink(wrapper_leaf.c_str()) == 0);
+	assert(unlink((outside + "/victim").c_str()) == 0);
+	assert(unlink(archive.c_str()) == 0);
+	assert(rmdir(output.c_str()) == 0);
+	assert(rmdir(outside.c_str()) == 0);
+	assert(unlink(broken.c_str()) == 0);
+	assert(rmdir(base.c_str()) == 0);
+}
+
 static void test_compare_utility()
 {
 	const test_entry first_entries[] = {
@@ -851,6 +982,7 @@ int main(int argc, char** argv)
 #endif
 
 	test_compare_utility();
+	test_safe_extraction();
 	test_open_fd();
 	test_append_only_safety();
 	test_validate_rechecks_terminal_directory();

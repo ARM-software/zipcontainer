@@ -19,6 +19,7 @@
 #include <vector>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <dlfcn.h>
@@ -1918,6 +1919,7 @@ static enum zipc_status zipc_file_open_status()
 static bool is_path_safe(const std::string& path)
 {
 	if (path.empty()) return false;
+	if (path.find('\0') != std::string::npos) return false;
 	if (path[0] == '/') return false;
 	if (path.find('\\') != std::string::npos) return false;
 
@@ -1932,29 +1934,32 @@ static bool is_path_safe(const std::string& path)
 	return true;
 }
 
-static std::string zipc_temp_path_for(const std::string& path)
+// Keep the verified parent open for temporary-file creation, cleanup and rename.
+static int zipc_extract_parent(int directory_fd, const std::string& path)
 {
-	const size_t slash = path.find_last_of('/');
-	std::string dir;
-	std::string base;
-	if (slash == std::string::npos)
+#ifdef O_PATH
+	constexpr int flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+	constexpr int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+	int parent_fd = openat(directory_fd, ".", flags);
+	if (parent_fd < 0) return -1;
+	for (size_t start = 0, slash = path.find('/'); slash != std::string::npos;
+		start = slash + 1, slash = path.find('/', start))
 	{
-		dir = ".";
-		base = path;
+		if (slash == start) continue;
+		const std::string component = path.substr(start, slash - start);
+		const int next_fd = openat(parent_fd, component.c_str(), flags | O_NOFOLLOW);
+		const int saved_errno = errno;
+		close(parent_fd);
+		if (next_fd < 0)
+		{
+			errno = saved_errno;
+			return -1;
+		}
+		parent_fd = next_fd;
 	}
-	else if (slash == 0)
-	{
-		dir = "/";
-		base = path.substr(1);
-	}
-	else
-	{
-		dir = path.substr(0, slash);
-		base = path.substr(slash + 1);
-	}
-	if (base.empty()) base = "zipc";
-	if (dir == "/") return "/." + base + ".zipc_tmp_XXXXXX";
-	return dir + "/." + base + ".zipc_tmp_XXXXXX";
+	return parent_fd;
 }
 
 enum zipc_status zipc_add_file(const std::string& zipname, const std::string& targetFile)
@@ -2016,64 +2021,108 @@ enum zipc_status zipc_add_file(const std::string& zipname, const std::string& ta
 	return zipc_close_preserving_status(z, status);
 }
 
-enum zipc_status zipc_extract_file(const std::string& zipname, const std::string& targetFile)
+// Random names plus O_EXCL avoid following or overwriting a pre-existing file.
+static int zipc_extract_temp(int parent_fd, const std::string& leaf, std::string& name)
 {
-	if (zipname.empty() || targetFile.empty()) return ZIPC_SYNTAX_ERROR;
-	if (!is_path_safe(targetFile)) return ZIPC_SYNTAX_ERROR;
-	if (zipname == targetFile) return ZIPC_PATH_NOT_FOUND;
+	FILE* random = fopen("/dev/urandom", "rb");
+	if (!random) return -1;
+	for (int attempt = 0; attempt < 32; ++attempt)
+	{
+		unsigned char bytes[16];
+		if (!read_fully(random, bytes, sizeof(bytes)))
+		{
+			fclose(random);
+			errno = EIO;
+			return -1;
+		}
+		name = ".zipc_tmp_";
+		for (unsigned char byte : bytes)
+		{
+			name += "0123456789abcdef"[byte >> 4];
+			name += "0123456789abcdef"[byte & 15];
+		}
+		if (name == leaf) continue;
+		const int fd = openat(parent_fd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+		const int saved_errno = errno;
+		if (fd >= 0 || saved_errno != EEXIST)
+		{
+			fclose(random);
+			errno = saved_errno;
+			return fd;
+		}
+	}
+	fclose(random);
+	errno = EEXIST;
+	return -1;
+}
 
-	enum zipc_status status = ZIPC_SUCCESS;
-	zipc* z = zipc_open(zipname.c_str(), "r", &status);
-	if (!z) return status;
-
-	const auto it = z->files.find(targetFile);
-	if (it == z->files.end()) return zipc_close_preserving_status(z, ZIPC_PATH_NOT_FOUND);
+enum zipc_status zipc_extract_file_at(zipc* handle, const std::string& entry, int directory_fd)
+{
+	if (!handle || handle->mode == ZIPC_WRITE_ONLY || !is_path_safe(entry)) return ZIPC_SYNTAX_ERROR;
+	const size_t slash = entry.find_last_of('/');
+	const std::string leaf = entry.substr(slash == std::string::npos ? 0 : slash + 1);
+	if (leaf.empty() || leaf == ".") return ZIPC_SYNTAX_ERROR;
+	const auto it = handle->files.find(entry);
+	if (it == handle->files.end()) return ZIPC_PATH_NOT_FOUND;
 	const filenode& node = it->second;
 
-	std::string temp_template = zipc_temp_path_for(targetFile);
-	std::vector<char> temp_path(temp_template.begin(), temp_template.end());
-	temp_path.push_back('\0');
-	const int output_fd = mkstemp(temp_path.data());
-	if (output_fd < 0) return zipc_close_preserving_status(z, zipc_file_open_status());
+	const int parent_fd = zipc_extract_parent(directory_fd, entry);
+	if (parent_fd < 0) return zipc_file_open_status();
+	std::string temp_name;
+	const int output_fd = zipc_extract_temp(parent_fd, leaf, temp_name);
+	if (output_fd < 0)
+	{
+		const enum zipc_status status = zipc_file_open_status();
+		close(parent_fd);
+		return status;
+	}
 
+	enum zipc_status status = ZIPC_SUCCESS;
 	FILE* output = fdopen(output_fd, "wb");
 	if (!output)
 	{
 		close(output_fd);
-		unlink(temp_path.data());
-		return zipc_close_preserving_status(z, ZIPC_IO_FAILURE);
+		status = ZIPC_IO_FAILURE;
 	}
-
-	if (!seek64(z->fp, node.data_offset, SEEK_SET))
+	else
 	{
-		fclose(output);
-		unlink(temp_path.data());
-		return zipc_close_preserving_status(z, ZIPC_IO_FAILURE);
-	}
-
-	std::vector<unsigned char> buf(64 * 1024);
-	uint64_t remaining = node.size;
-	while (remaining > 0)
-	{
-		const size_t chunk = remaining < (uint64_t)buf.size() ? (size_t)remaining : buf.size();
-		if (!read_fully(z->fp, buf.data(), chunk) || !write_all(output, buf.data(), chunk))
+		if (!seek64(handle->fp, node.data_offset, SEEK_SET)) status = ZIPC_IO_FAILURE;
+		std::vector<unsigned char> buf(64 * 1024);
+		uint64_t remaining = node.size;
+		while (status == ZIPC_SUCCESS && remaining > 0)
 		{
-			fclose(output);
-			unlink(temp_path.data());
-			return zipc_close_preserving_status(z, ZIPC_IO_FAILURE);
+			const size_t chunk = std::min<uint64_t>(remaining, buf.size());
+			if (!read_fully(handle->fp, buf.data(), chunk) || !write_all(output, buf.data(), chunk)) status = ZIPC_IO_FAILURE;
+			remaining -= chunk;
 		}
-		remaining -= chunk;
+		if (status == ZIPC_SUCCESS && fchmod(output_fd, 0600) != 0) status = ZIPC_IO_FAILURE;
+		if (fclose(output) != 0) status = ZIPC_IO_FAILURE;
 	}
+	if (status == ZIPC_SUCCESS)
+	{
+		struct stat archive_stat;
+		struct stat destination_stat;
+		if (fstat(fileno(handle->fp), &archive_stat) != 0) status = ZIPC_IO_FAILURE;
+		else if (fstatat(parent_fd, leaf.c_str(), &destination_stat, AT_SYMLINK_NOFOLLOW) == 0)
+		{
+			if (archive_stat.st_dev == destination_stat.st_dev && archive_stat.st_ino == destination_stat.st_ino)
+				status = ZIPC_PATH_NOT_FOUND;
+		}
+		else if (errno != ENOENT) status = zipc_file_open_status();
+	}
+	if (status == ZIPC_SUCCESS && renameat(parent_fd, temp_name.c_str(), parent_fd, leaf.c_str()) != 0) status = ZIPC_IO_FAILURE;
+	if (status != ZIPC_SUCCESS) unlinkat(parent_fd, temp_name.c_str(), 0);
+	close(parent_fd);
+	return status;
+}
 
-	if (fclose(output) != 0)
-	{
-		unlink(temp_path.data());
-		return zipc_close_preserving_status(z, ZIPC_IO_FAILURE);
-	}
-	if (rename(temp_path.data(), targetFile.c_str()) != 0)
-	{
-		unlink(temp_path.data());
-		return zipc_close_preserving_status(z, ZIPC_IO_FAILURE);
-	}
-	return zipc_close_preserving_status(z, ZIPC_SUCCESS);
+enum zipc_status zipc_extract_file(const std::string& zipname, const std::string& targetFile)
+{
+	if (zipname.empty() || !is_path_safe(targetFile)) return ZIPC_SYNTAX_ERROR;
+	if (zipname == targetFile) return ZIPC_PATH_NOT_FOUND;
+	enum zipc_status status = ZIPC_SUCCESS;
+	zipc* z = zipc_open(zipname.c_str(), "r", &status);
+	if (!z) return status;
+	status = zipc_extract_file_at(z, targetFile, AT_FDCWD);
+	return zipc_close_preserving_status(z, status);
 }
