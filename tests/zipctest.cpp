@@ -650,9 +650,20 @@ static void test_safe_extraction()
 	assert(z);
 	const int directory_fd = open(output.c_str(), O_RDONLY | O_DIRECTORY);
 	assert(directory_fd >= 0);
-	const char* invalid[] = {"../outside/victim", "a/../../victim", "a/..", "/tmp/victim", "a\\victim", "", "nested/", "."};
+	const char* invalid[] = {"../outside/victim", "a/../../victim", "a/..", "/tmp/victim", "a\\victim", "", "nested/", ".", "nested/."};
 	for (const char* path : invalid) assert(zipc_extract_file_at(z, path, directory_fd) == ZIPC_SYNTAX_ERROR);
+	assert(zipc_extract_file_at(nullptr, "victim", directory_fd) == ZIPC_SYNTAX_ERROR);
 	assert(zipc_extract_file_at(z, std::string("victim\0ignored", 14), directory_fd) == ZIPC_SYNTAX_ERROR);
+	assert(zipc_extract_file_at(z, "victim", -1) == ZIPC_IO_FAILURE);
+	const int file_fd = open(archive.c_str(), O_RDONLY);
+	assert(file_fd >= 0);
+	assert(zipc_extract_file_at(z, "victim", file_fd) == ZIPC_PATH_NOT_FOUND);
+	assert(close(file_fd) == 0);
+	zipc* write_only = zipc_open((base + "/write-only.zip").c_str(), "w", &status);
+	assert(write_only);
+	assert(zipc_extract_file_at(write_only, "victim", directory_fd) == ZIPC_PERMISSION_FAILURE);
+	assert(zipc_close(write_only) == ZIPC_SUCCESS);
+	assert(unlink((base + "/write-only.zip").c_str()) == 0);
 	assert(zipc_extract_file_at(z, "link/victim", directory_fd) != ZIPC_SUCCESS);
 	assert(zipc_extract_file_at(z, "missing", directory_fd) == ZIPC_PATH_NOT_FOUND);
 	assert(zipc_extract_file_at(z, "test.zip", directory_fd) == ZIPC_PATH_NOT_FOUND);
@@ -680,9 +691,12 @@ static void test_safe_extraction()
 	assert(file_size_on_disk((output + "/empty").c_str()) == 0);
 	struct stat st;
 	assert(stat((output + "/empty").c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
-	// A directory cannot be replaced by a file; failed rename must clean up too.
+	// A directory cannot be replaced by a file; destination checks reject before temp creation.
 	assert(mkdir((output + "/blocked").c_str(), 0700) == 0);
+	assert(chmod(output.c_str(), 0500) == 0);
+	assert(zipc_extract_file_at(z, "test.zip", directory_fd) == ZIPC_PATH_NOT_FOUND);
 	assert(zipc_extract_file_at(z, "blocked", directory_fd) == ZIPC_IO_FAILURE);
+	assert(chmod(output.c_str(), 0700) == 0);
 	assert(lstat((output + "/blocked").c_str(), &st) == 0 && S_ISDIR(st.st_mode));
 	assert(zipc_extract_file_at(z, "victim", directory_fd) == ZIPC_SUCCESS);
 	assert(zipc_extract_file_at(z, "hard", directory_fd) == ZIPC_SUCCESS);
@@ -691,7 +705,10 @@ static void test_safe_extraction()
 	assert((st.st_mode & 0777) == 0600);
 	assert(zipc_close(z) == ZIPC_SUCCESS);
 
-	// The original helper must also reject parent links and safely replace leaf links.
+	// The original helper must also reject invalid paths, parent links and safely replace leaf links.
+	assert(zipc_extract_file(".", ".") == ZIPC_SYNTAX_ERROR);
+	assert(zipc_extract_file("nested/", "nested/") == ZIPC_SYNTAX_ERROR);
+	assert(zipc_extract_file(archive + std::string("\0ignored", 8), wrapper_leaf) == ZIPC_SYNTAX_ERROR);
 	assert(zipc_extract_file(archive, wrapper_parent) != ZIPC_SUCCESS);
 	assert(symlink("../outside/victim", wrapper_leaf.c_str()) == 0);
 	assert(zipc_extract_file(archive, wrapper_leaf) == ZIPC_SUCCESS);
@@ -701,6 +718,11 @@ static void test_safe_extraction()
 	assert(symlink("../outside/missing", wrapper_leaf.c_str()) == 0);
 	assert(zipc_extract_file(archive, wrapper_leaf) == ZIPC_SUCCESS);
 	assert(access((outside + "/missing").c_str(), F_OK) == -1);
+	assert(unlink(wrapper_leaf.c_str()) == 0);
+	assert(symlink("test.zip", wrapper_leaf.c_str()) == 0);
+	assert(zipc_extract_file(wrapper_leaf, wrapper_leaf) == ZIPC_SUCCESS);
+	assert(read_text_file(wrapper_leaf.c_str()) == "wrapper contents");
+	assert(read_binary_file(archive.c_str()) == archive_contents);
 
 	// A failed copy must preserve the old destination and remove its temporary file.
 	const std::string large(128 * 1024, 'x');
