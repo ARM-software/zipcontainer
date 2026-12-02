@@ -521,7 +521,7 @@ static void test_append_only_safety()
 	unlink(filename);
 
 	enum zipc_status status = ZIPC_SUCCESS;
-	zipc* z = zipc_open(filename, "w", &status);
+	zipc* z = zipc_open(filename, "a", &status);
 	assert(status == ZIPC_SUCCESS);
 	assert(z);
 
